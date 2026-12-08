@@ -3,6 +3,12 @@
  * - x: lateral court width (negative = left side, positive = right side, 0 = center line)
  * - y: court length along the playing axis (negative = player/bottom half, positive = opponent/top half, 0 = net)
  * - z: vertical height above the court surface (z = 0 at court floor, positive upward)
+ *
+ * LEGACY PROTOTYPE (legacy/index.html): net at y = 6.72, player on the high-y
+ * side (serves from y = 13.75), CPU on the low-y side, z = height. Both systems
+ * put the player's right (even) serve at +x, so x carries over unchanged:
+ *   x_new = x_legacy,  y_new = 6.72 - y_legacy,  z_new = z_legacy
+ * Use fromLegacyCourt / toLegacyCourt below rather than converting by hand.
  */
 
 import { Side, ServiceSide } from './scoring';
@@ -225,4 +231,17 @@ export function evaluateNetOutcome(params: {
     hitterLosesRally: true,
     reason: 'Ball did not land legally in the opponent court — rally lost.',
   };
+}
+
+/** Net position along y in legacy/index.html coordinates. */
+export const LEGACY_NET_Y = 6.72;
+
+/** Converts a legacy/index.html court position into engine coordinates. */
+export function fromLegacyCourt(point: Vec3): Vec3 {
+  return { x: point.x, y: LEGACY_NET_Y - point.y, z: point.z };
+}
+
+/** Converts an engine court position into legacy/index.html coordinates. */
+export function toLegacyCourt(point: Vec3): Vec3 {
+  return { x: point.x, y: LEGACY_NET_Y - point.y, z: point.z };
 }

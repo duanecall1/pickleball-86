@@ -5,9 +5,10 @@ import {
   DEFAULT_COURT_BOUNDS,
   Vec2,
   Vec3,
+  evaluateNetOutcome,
   evaluateServeLanding,
 } from './rules';
-import { beginSinglesServe, resolveSinglesRallyOutcome } from './scoring';
+import { Side, beginSinglesServe, resolveSinglesRallyOutcome } from './scoring';
 import {
   FullGameSessionState,
   createInitialGameSession,
@@ -28,6 +29,31 @@ export interface PlayableBallState {
   isServe: boolean;
   bouncesOnCurrentSide: number;
   elapsedUnreturnedSeconds: number;
+  /** Side that last struck the ball. */
+  lastHitter: Side;
+  /** True after a low net impact sent the ball back toward the hitter. */
+  netRebound: boolean;
+}
+
+export type NetContact = 'clear' | 'cord' | 'rebound';
+
+/** A ball crossing within this distance below the tape is a net cord that rolls over. */
+export const NET_CORD_BAND_METERS = 0.06;
+
+/** Height above the court at which the ball counts as touching the floor. */
+export const BALL_FLOOR_Z = 0.09;
+
+/** Serve flight time from contact to first bounce. Keeps the arc well above the net. */
+export const SERVE_FLIGHT_SECONDS = 1.0;
+
+export function classifyNetCrossing(zAtNet: number, netHeight: number): NetContact {
+  if (zAtNet >= netHeight) {
+    return 'clear';
+  }
+  if (zAtNet >= netHeight - NET_CORD_BAND_METERS) {
+    return 'cord';
+  }
+  return 'rebound';
 }
 
 export interface PlayableLastShot {
@@ -57,6 +83,8 @@ export function createIdlePlayableBall(): PlayableBallState {
     isServe: false,
     bouncesOnCurrentSide: 0,
     elapsedUnreturnedSeconds: 0,
+    lastHitter: 'player',
+    netRebound: false,
   };
 }
 
@@ -107,12 +135,16 @@ export function triggerPlayerServe(
     x: -sideSign * (bounds.halfWidth * 0.45),
     y: bounds.kitchenDepth + (bounds.halfLength - bounds.kitchenDepth) * 0.5,
   };
-  const speed = Math.min(7, Math.max(3, state.game.session.machineSettings.paceMps));
-  const dy = target.y - startY;
-  const dx = target.x - sideSign * 0.75;
-  const dist2d = Math.max(0.1, Math.hypot(dx, dy));
-  const vy = (dy / dist2d) * speed;
-  const vx = (dx / dist2d) * speed;
+  // Solve the launch so the ball reaches the target at floor height after
+  // SERVE_FLIGHT_SECONDS: horizontal velocity covers the distance, and vz
+  // offsets gravity over the same time (z0 + vz*T - g*T^2/2 = floor).
+  const startX = sideSign * 0.75;
+  const startZ = 0.95;
+  const gravity = 9.81;
+  const t = SERVE_FLIGHT_SECONDS;
+  const vx = (target.x - startX) / t;
+  const vy = (target.y - startY) / t;
+  const vz = (BALL_FLOOR_Z - startZ + 0.5 * gravity * t * t) / t;
 
   return {
     ...state,
@@ -124,11 +156,13 @@ export function triggerPlayerServe(
     },
     ball: {
       active: true,
-      position: { x: sideSign * 0.75, y: startY, z: 0.95 },
-      velocity: { x: vx, y: vy, z: 2.2 },
+      position: { x: startX, y: startY, z: startZ },
+      velocity: { x: vx, y: vy, z: vz },
       isServe: true,
       bouncesOnCurrentSide: 0,
       elapsedUnreturnedSeconds: 0,
+      lastHitter: 'player',
+      netRebound: false,
     },
     lastEventMessage: `Player served (${nextScore.serviceSide}).`,
   };
@@ -202,16 +236,76 @@ export function stepPlayableCourt(
   }
 
   const gravity = 9.81;
-  const nextX = next.ball.position.x + next.ball.velocity.x * dt;
-  const nextY = next.ball.position.y + next.ball.velocity.y * dt;
-  let nextZ = next.ball.position.z + next.ball.velocity.z * dt - 0.5 * gravity * dt * dt;
+  const prev = next.ball.position;
+  let vx = next.ball.velocity.x;
+  let vy = next.ball.velocity.y;
+  let nextX = prev.x + vx * dt;
+  let nextY = prev.y + vy * dt;
+  let nextZ = prev.z + next.ball.velocity.z * dt - 0.5 * gravity * dt * dt;
   let nextVz = next.ball.velocity.z - gravity * dt;
   let bounces = next.ball.bouncesOnCurrentSide;
+  let netRebound = next.ball.netRebound;
 
-  if (nextZ <= 0.09) {
-    nextZ = 0.09;
+  // Net at y = 0. Interpolate the height where the ball crosses the plane.
+  const crossesNet = prev.y !== 0 && Math.sign(prev.y) !== Math.sign(nextY);
+  if (crossesNet && !netRebound) {
+    const frac = prev.y / (prev.y - nextY);
+    const zAtNet = prev.z + (nextZ - prev.z) * frac;
+    const contact = classifyNetCrossing(zAtNet, bounds.netHeight);
+    if (contact === 'cord') {
+      // Clips the tape and rolls over, slowed, staying live.
+      vx *= 0.7;
+      vy *= 0.55;
+      nextVz = Math.abs(nextVz) * 0.3;
+    } else if (contact === 'rebound') {
+      // Low impact: the ball comes back toward the hitter's side.
+      nextX = prev.x + (nextX - prev.x) * frac;
+      nextY = Math.sign(prev.y) * 0.05;
+      nextZ = Math.max(BALL_FLOOR_Z, zAtNet);
+      vx *= 0.5;
+      vy = -vy * 0.25;
+      nextVz = Math.min(0, nextVz);
+      netRebound = true;
+    }
+  }
+
+  if (nextZ <= BALL_FLOOR_Z) {
+    nextZ = BALL_FLOOR_Z;
     nextVz = Math.abs(nextVz) * 0.76;
     bounces += 1;
+
+    if (netRebound) {
+      const outcome = evaluateNetOutcome({
+        crossedNet: false,
+        landedInOpponentCourt: false,
+        reboundedTowardHitterSide: true,
+      });
+      if (next.game.session.mode === 'singles' && next.game.score.phase === 'in_rally') {
+        const rallyWinner: Side = next.ball.lastHitter === 'player' ? 'cpu' : 'player';
+        const updatedScore = resolveSinglesRallyOutcome(next.game.score, rallyWinner);
+        return {
+          ...next,
+          game: {
+            ...next.game,
+            score: updatedScore,
+            session: { ...next.game.session, hasActiveBall: false },
+            hasActiveBall: false,
+          },
+          ball: createIdlePlayableBall(),
+          lastEventMessage: outcome.reason,
+        };
+      }
+      return {
+        ...next,
+        game: {
+          ...next.game,
+          session: { ...next.game.session, hasActiveBall: false },
+          hasActiveBall: false,
+        },
+        ball: createIdlePlayableBall(),
+        lastEventMessage: outcome.reason,
+      };
+    }
 
     if (next.game.session.mode === 'singles' && next.ball.isServe && bounces === 1) {
       const serveEval = evaluateServeLanding({
@@ -302,6 +396,8 @@ export function stepPlayableCourt(
         isServe: false,
         bouncesOnCurrentSide: 0,
         elapsedUnreturnedSeconds: 0,
+        lastHitter: 'player',
+        netRebound: false,
       },
       lastEventMessage: feel.feelSummary,
     };
@@ -312,8 +408,9 @@ export function stepPlayableCourt(
     ball: {
       ...next.ball,
       position: { x: nextX, y: nextY, z: nextZ },
-      velocity: { x: next.ball.velocity.x, y: next.ball.velocity.y, z: nextVz },
+      velocity: { x: vx, y: vy, z: nextVz },
       bouncesOnCurrentSide: bounces,
+      netRebound,
       elapsedUnreturnedSeconds: next.ball.elapsedUnreturnedSeconds + dt,
     },
   };
