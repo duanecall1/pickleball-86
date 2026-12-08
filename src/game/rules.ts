@@ -1,3 +1,10 @@
+/**
+ * COORDINATE SYSTEM (src/game/rules.ts):
+ * - x: lateral court width (negative = left side, positive = right side, 0 = center line)
+ * - y: court length along the playing axis (negative = player/bottom half, positive = opponent/top half, 0 = net)
+ * - z: vertical height above the court surface (z = 0 at court floor, positive upward)
+ */
+
 import { Side, ServiceSide } from './scoring';
 
 export interface CourtBounds {
@@ -9,13 +16,19 @@ export interface CourtBounds {
 
 export const DEFAULT_COURT_BOUNDS: CourtBounds = {
   halfWidth: 3.05,
-  halfLength: 6.7,
+  halfLength: 6.72,
   kitchenDepth: 2.13,
   netHeight: 0.91,
 };
 
 export interface Vec2 {
   x: number;
+  y: number;
+}
+
+export interface Vec3 {
+  x: number;
+  y: number;
   z: number;
 }
 
@@ -55,7 +68,7 @@ export function isWithinOuterCourt(
 ): boolean {
   return (
     Math.abs(point.x) <= bounds.halfWidth + epsilon &&
-    Math.abs(point.z) <= bounds.halfLength + epsilon
+    Math.abs(point.y) <= bounds.halfLength + epsilon
   );
 }
 
@@ -67,12 +80,13 @@ export function isInKitchenOrOnLine(
   bounds: CourtBounds = DEFAULT_COURT_BOUNDS,
   epsilon = 0.02
 ): boolean {
-  return Math.abs(point.z) <= bounds.kitchenDepth + epsilon;
+  return Math.abs(point.y) <= bounds.kitchenDepth + epsilon;
 }
 
 /**
  * Evaluates a serve landing point against diagonal placement, outer bounds,
- * and kitchen-line fault rules (kitchen line on serve is a fault).
+ * and kitchen-line fault rules (kitchen line on serve is a fault; center line
+ * and outer boundary lines are IN).
  */
 export function evaluateServeLanding(params: {
   server: Side;
@@ -91,40 +105,54 @@ export function evaluateServeLanding(params: {
     return { legal: false, reason: 'Serve landed out of bounds.' };
   }
 
-  // Player serves from +z toward -z; CPU serves from -z toward +z.
+  // Player serves from negative y toward positive y; CPU serves from positive y toward negative y.
   const landsOnReceiverHalf =
     params.server === 'player'
-      ? params.landingPoint.z < 0
-      : params.landingPoint.z > 0;
+      ? params.landingPoint.y > 0
+      : params.landingPoint.y < 0;
 
   if (!landsOnReceiverHalf) {
     return { legal: false, reason: 'Serve did not land in the opponent court.' };
   }
 
   // Kitchen line on serve is a fault (must be strictly past kitchenDepth).
-  if (Math.abs(params.landingPoint.z) <= bounds.kitchenDepth + 0.02) {
+  if (Math.abs(params.landingPoint.y) <= bounds.kitchenDepth + 0.02) {
     return {
       legal: false,
       reason: 'Serve fault: landed on or inside the non-volley zone (kitchen) line.',
     };
   }
 
-  // Diagonal check: right/even serves crosscourt; left/odd serves crosscourt.
-  const expectedTargetSignX =
-    params.server === 'player'
-      ? params.serviceSide === 'right'
-        ? -1
-        : 1
-      : params.serviceSide === 'right'
-        ? 1
-        : -1;
-
-  const actualSignX = params.landingPoint.x >= 0 ? 1 : -1;
-  if (actualSignX !== expectedTargetSignX) {
-    return {
-      legal: false,
-      reason: 'Serve fault: did not land in the diagonal service court.',
-    };
+  // Diagonal check with center line (x = 0) treated as IN:
+  // Player serving from right (x >= 0, even score) targets left half (x <= 0).
+  // Player serving from left (x <= 0, odd score) targets right half (x >= 0).
+  const epsilonX = 0.02;
+  if (params.server === 'player') {
+    if (params.serviceSide === 'right' && params.landingPoint.x > epsilonX) {
+      return {
+        legal: false,
+        reason: 'Serve fault: did not land in the diagonal service court.',
+      };
+    }
+    if (params.serviceSide === 'left' && params.landingPoint.x < -epsilonX) {
+      return {
+        legal: false,
+        reason: 'Serve fault: did not land in the diagonal service court.',
+      };
+    }
+  } else {
+    if (params.serviceSide === 'right' && params.landingPoint.x < -epsilonX) {
+      return {
+        legal: false,
+        reason: 'Serve fault: did not land in the diagonal service court.',
+      };
+    }
+    if (params.serviceSide === 'left' && params.landingPoint.x > epsilonX) {
+      return {
+        legal: false,
+        reason: 'Serve fault: did not land in the diagonal service court.',
+      };
+    }
   }
 
   return { legal: true };
