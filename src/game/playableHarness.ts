@@ -10,6 +10,17 @@ import {
 } from './rules';
 import { Side, beginSinglesServe, resolveSinglesRallyOutcome } from './scoring';
 import {
+  BALL_FLOOR_Z,
+  GRAVITY,
+  courtSideOf,
+  cpuReturnTarget,
+  judgeRallyBounce,
+  judgeVolley,
+  opponentOf,
+  solveLaunch,
+  startingPositions,
+} from './rally';
+import {
   FullGameSessionState,
   createInitialGameSession,
   handleCameraSelection,
@@ -33,6 +44,8 @@ export interface PlayableBallState {
   lastHitter: Side;
   /** True after a low net impact sent the ball back toward the hitter. */
   netRebound: boolean;
+  /** Shot number in the rally: 0 = serve, 1 = return, 2 = third shot. */
+  shotIndex: number;
 }
 
 export type NetContact = 'clear' | 'cord' | 'rebound';
@@ -40,8 +53,20 @@ export type NetContact = 'clear' | 'cord' | 'rebound';
 /** A ball crossing within this distance below the tape is a net cord that rolls over. */
 export const NET_CORD_BAND_METERS = 0.06;
 
-/** Height above the court at which the ball counts as touching the floor. */
-export const BALL_FLOOR_Z = 0.09;
+export { BALL_FLOOR_Z };
+
+/** Seconds the CPU waits before serving. */
+export const CPU_SERVE_DELAY_SECONDS = 1.2;
+
+/** CPU footspeed and reach. Balls placed beyond these are winners. */
+export const CPU_MOVE_SPEED_MPS = 4.0;
+export const CPU_REACH_METERS = 0.9;
+
+/** Player shot flight time is clamped to this range so arcs stay playable. */
+export const PLAYER_SHOT_FLIGHT_RANGE: readonly [number, number] = [0.7, 1.6];
+
+/** CPU return flight time. */
+export const CPU_RETURN_FLIGHT_SECONDS = 1.15;
 
 /** Serve flight time from contact to first bounce. Keeps the arc well above the net. */
 export const SERVE_FLIGHT_SECONDS = 1.0;
@@ -67,6 +92,11 @@ export interface PlayableCourtState {
   input: ActiveInputState;
   ball: PlayableBallState;
   playerPosition: Vec2;
+  cpuPosition: Vec2;
+  /** Counts up while the CPU waits to serve. */
+  cpuServeTimerSeconds: number;
+  /** CPU returns this game, used to alternate placement. */
+  cpuReturnCount: number;
   neutralPaddleHeightMeters: number;
   warmupContacts: number;
   warmupCurrentRally: number;
@@ -85,6 +115,7 @@ export function createIdlePlayableBall(): PlayableBallState {
     elapsedUnreturnedSeconds: 0,
     lastHitter: 'player',
     netRebound: false,
+    shotIndex: 0,
   };
 }
 
@@ -106,7 +137,12 @@ export function createPlayableCourtState(
       activeRightPointerId: null,
     },
     ball: createIdlePlayableBall(),
-    playerPosition: { x: 0, y: -Math.min(4.3, bounds.halfLength - 1.2) },
+    ...(() => {
+      const spots = startingPositions('player', 'right', bounds);
+      return { playerPosition: spots.player, cpuPosition: spots.cpu };
+    })(),
+    cpuServeTimerSeconds: 0,
+    cpuReturnCount: 0,
     neutralPaddleHeightMeters: 0.92,
     warmupContacts: 0,
     warmupCurrentRally: 0,
@@ -140,11 +176,7 @@ export function triggerPlayerServe(
   // offsets gravity over the same time (z0 + vz*T - g*T^2/2 = floor).
   const startX = sideSign * 0.75;
   const startZ = 0.95;
-  const gravity = 9.81;
-  const t = SERVE_FLIGHT_SECONDS;
-  const vx = (target.x - startX) / t;
-  const vy = (target.y - startY) / t;
-  const vz = (BALL_FLOOR_Z - startZ + 0.5 * gravity * t * t) / t;
+  const launch = solveLaunch({ x: startX, y: startY, z: startZ }, target, SERVE_FLIGHT_SECONDS);
 
   return {
     ...state,
@@ -157,14 +189,86 @@ export function triggerPlayerServe(
     ball: {
       active: true,
       position: { x: startX, y: startY, z: startZ },
-      velocity: { x: vx, y: vy, z: vz },
+      velocity: launch,
       isServe: true,
       bouncesOnCurrentSide: 0,
       elapsedUnreturnedSeconds: 0,
       lastHitter: 'player',
       netRebound: false,
+      shotIndex: 0,
     },
     lastEventMessage: `Player served (${nextScore.serviceSide}).`,
+  };
+}
+
+/** CPU serve, mirrored from the player's: CPU's right is -x. */
+export function triggerCpuServe(
+  state: PlayableCourtState,
+  bounds: CourtBounds = DEFAULT_COURT_BOUNDS
+): PlayableCourtState {
+  if (
+    state.game.session.mode !== 'singles' ||
+    state.game.score.phase !== 'awaiting_serve' ||
+    state.game.score.server !== 'cpu'
+  ) {
+    return state;
+  }
+
+  const nextScore = beginSinglesServe(state.game.score);
+  const sideSign = nextScore.serviceSide === 'right' ? -1 : 1;
+  const start: Vec3 = { x: sideSign * 0.75, y: bounds.halfLength - 0.35, z: 0.95 };
+  const target: Vec2 = {
+    x: -sideSign * (bounds.halfWidth * 0.45),
+    y: -(bounds.kitchenDepth + (bounds.halfLength - bounds.kitchenDepth) * 0.5),
+  };
+
+  return {
+    ...state,
+    game: {
+      ...state.game,
+      score: nextScore,
+      session: { ...state.game.session, hasActiveBall: true },
+      hasActiveBall: true,
+    },
+    cpuServeTimerSeconds: 0,
+    ball: {
+      active: true,
+      position: start,
+      velocity: solveLaunch(start, target, SERVE_FLIGHT_SECONDS),
+      isServe: true,
+      bouncesOnCurrentSide: 0,
+      elapsedUnreturnedSeconds: 0,
+      lastHitter: 'cpu',
+      netRebound: false,
+      shotIndex: 0,
+    },
+    lastEventMessage: `CPU served (${nextScore.serviceSide}). Let it bounce.`,
+  };
+}
+
+/** Scores the rally, clears the ball, and sets both players for the next point. */
+function endRally(
+  state: PlayableCourtState,
+  winner: Side,
+  reason: string | undefined,
+  bounds: CourtBounds
+): PlayableCourtState {
+  const score = resolveSinglesRallyOutcome(state.game.score, winner);
+  const spots = startingPositions(score.server, score.serviceSide, bounds);
+  return {
+    ...state,
+    game: {
+      ...state.game,
+      score,
+      session: { ...state.game.session, hasActiveBall: false },
+      hasActiveBall: false,
+    },
+    ball: createIdlePlayableBall(),
+    playerPosition: spots.player,
+    cpuPosition: spots.cpu,
+    cpuServeTimerSeconds: 0,
+    input: { ...state.input, tapMoveTarget: null },
+    lastEventMessage: reason ? `${reason} ${score.lastCallout}` : score.lastCallout,
   };
 }
 
@@ -174,12 +278,15 @@ export function stepPlayableCourt(
   bounds: CourtBounds = DEFAULT_COURT_BOUNDS
 ): PlayableCourtState {
   const dt = Math.max(0, Math.min(0.05, deltaSeconds));
+  // One-frame presses (serve, swing, pause) are read from this frame's input,
+  // then cleared for the next frame.
+  const frame = state.input;
   let next: PlayableCourtState = {
     ...state,
     input: beginInputFrame(state.input),
   };
 
-  if (next.input.pauseToggledThisStep) {
+  if (frame.pauseToggledThisStep) {
     next = {
       ...next,
       game: {
@@ -189,7 +296,7 @@ export function stepPlayableCourt(
     };
   }
 
-  if (next.input.serveRequestedThisStep) {
+  if (frame.serveRequestedThisStep) {
     next = triggerPlayerServe(next, bounds);
   }
 
@@ -231,11 +338,27 @@ export function stepPlayableCourt(
     y: Math.max(-maxY, Math.min(maxY, py)),
   };
 
+  const inSinglesRally =
+    next.game.session.mode === 'singles' && next.game.score.phase === 'in_rally';
+
+  if (
+    !next.ball.active &&
+    next.game.session.mode === 'singles' &&
+    next.game.score.phase === 'awaiting_serve' &&
+    next.game.score.server === 'cpu'
+  ) {
+    const timer = next.cpuServeTimerSeconds + dt;
+    next =
+      timer >= CPU_SERVE_DELAY_SECONDS
+        ? triggerCpuServe(next, bounds)
+        : { ...next, cpuServeTimerSeconds: timer };
+  }
+
   if (!next.ball.active) {
     return next;
   }
 
-  const gravity = 9.81;
+  const gravity = GRAVITY;
   const prev = next.ball.position;
   let vx = next.ball.velocity.x;
   let vy = next.ball.velocity.y;
@@ -280,20 +403,8 @@ export function stepPlayableCourt(
         landedInOpponentCourt: false,
         reboundedTowardHitterSide: true,
       });
-      if (next.game.session.mode === 'singles' && next.game.score.phase === 'in_rally') {
-        const rallyWinner: Side = next.ball.lastHitter === 'player' ? 'cpu' : 'player';
-        const updatedScore = resolveSinglesRallyOutcome(next.game.score, rallyWinner);
-        return {
-          ...next,
-          game: {
-            ...next.game,
-            score: updatedScore,
-            session: { ...next.game.session, hasActiveBall: false },
-            hasActiveBall: false,
-          },
-          ball: createIdlePlayableBall(),
-          lastEventMessage: outcome.reason,
-        };
+      if (inSinglesRally) {
+        return endRally(next, opponentOf(next.ball.lastHitter), outcome.reason, bounds);
       }
       return {
         ...next,
@@ -307,28 +418,28 @@ export function stepPlayableCourt(
       };
     }
 
-    if (next.game.session.mode === 'singles' && next.ball.isServe && bounces === 1) {
-      const serveEval = evaluateServeLanding({
-        server: next.game.score.server,
-        serviceSide: next.game.score.serviceSide,
-        landingPoint: { x: nextX, y: nextY },
-        crossedNet: true,
-        bounds,
-      });
-      if (!serveEval.legal) {
-        const rallyWinner = next.game.score.server === 'player' ? 'cpu' : 'player';
-        const updatedScore = resolveSinglesRallyOutcome(next.game.score, rallyWinner);
-        return {
-          ...next,
-          game: {
-            ...next.game,
-            score: updatedScore,
-            session: { ...next.game.session, hasActiveBall: false },
-            hasActiveBall: false,
-          },
-          ball: createIdlePlayableBall(),
-          lastEventMessage: serveEval.reason ?? updatedScore.lastCallout,
-        };
+    if (inSinglesRally) {
+      if (next.ball.isServe && bounces === 1) {
+        const serveEval = evaluateServeLanding({
+          server: next.game.score.server,
+          serviceSide: next.game.score.serviceSide,
+          landingPoint: { x: nextX, y: nextY },
+          crossedNet: true,
+          bounds,
+        });
+        if (!serveEval.legal) {
+          return endRally(next, opponentOf(next.game.score.server), serveEval.reason, bounds);
+        }
+      } else {
+        const ruling = judgeRallyBounce({
+          hitter: next.ball.lastHitter,
+          point: { x: nextX, y: nextY },
+          bounceIndex: bounces,
+          bounds,
+        });
+        if (ruling.rallyOver && ruling.loser) {
+          return endRally(next, opponentOf(ruling.loser), ruling.reason, bounds);
+        }
       }
     }
   }
@@ -339,7 +450,22 @@ export function stepPlayableCourt(
       nextY - (next.playerPosition.y + next.input.paddleReachOffset.y)
     ) <= 0.8 && Math.abs(nextZ - next.neutralPaddleHeightMeters) <= 0.65;
 
-  if (canConnect && (next.input.holdingBlock || next.input.swingTriggeredThisStep)) {
+  const playerTriesToHit = next.input.holdingBlock || frame.swingTriggeredThisStep;
+  if (canConnect && playerTriesToHit && next.ball.lastHitter !== 'player') {
+    if (inSinglesRally && bounces === 0) {
+      const volley = judgeVolley({
+        hitter: 'player',
+        incomingShotIndex: next.ball.shotIndex,
+        hitterPosition: next.playerPosition,
+        server: next.game.score.server,
+        serviceSide: next.game.score.serviceSide,
+        bounds,
+      });
+      if (volley.rallyOver) {
+        return endRally(next, 'cpu', volley.reason, bounds);
+      }
+    }
+
     const shotKind: ShotKind = next.input.holdingBlock
       ? 'BLOCK'
       : next.input.gestureSpeedMps >= 7.2
@@ -361,13 +487,12 @@ export function stepPlayableCourt(
       bounds,
     });
 
-    const dy = feel.targetPoint.y - nextY;
-    const dx = feel.targetPoint.x - nextX;
-    const dist = Math.max(0.1, Math.hypot(dx, dy));
-    const flightTime = Math.max(0.25, dist / feel.horizontalSpeedMps);
-    const vy = (dy / dist) * feel.horizontalSpeedMps;
-    const vx = (dx / dist) * feel.horizontalSpeedMps;
-    const vz = feel.loftArcMeters / flightTime + 0.5 * gravity * flightTime;
+    // Land on the target: flight time follows shot pace, clamped so soft
+    // shots don't balloon and firm ones still clear the net.
+    const dist = Math.max(0.1, Math.hypot(feel.targetPoint.x - nextX, feel.targetPoint.y - nextY));
+    const [minFlight, maxFlight] = PLAYER_SHOT_FLIGHT_RANGE;
+    const flightTime = Math.max(minFlight, Math.min(maxFlight, dist / feel.horizontalSpeedMps));
+    const launch = solveLaunch({ x: nextX, y: nextY, z: nextZ }, feel.targetPoint, flightTime);
 
     const nextRally =
       next.game.session.mode === 'warmup' ? next.warmupCurrentRally + 1 : next.warmupCurrentRally;
@@ -392,15 +517,62 @@ export function stepPlayableCourt(
       ball: {
         active: true,
         position: { x: nextX, y: nextY, z: nextZ },
-        velocity: { x: vx, y: vy, z: vz },
+        velocity: launch,
         isServe: false,
         bouncesOnCurrentSide: 0,
         elapsedUnreturnedSeconds: 0,
         lastHitter: 'player',
         netRebound: false,
+        shotIndex: next.ball.shotIndex + 1,
       },
       lastEventMessage: feel.feelSummary,
     };
+  }
+
+  // CPU: chase the ball once the player has hit it, return it after one bounce.
+  if (inSinglesRally && next.ball.lastHitter === 'player' && !netRebound) {
+    const home = bounds.halfLength - 0.4;
+    const chase: Vec2 = {
+      x: Math.max(-bounds.halfWidth, Math.min(bounds.halfWidth, nextX)),
+      y: bounces >= 1 && courtSideOf(nextY) === 'cpu' ? Math.max(0.5, nextY) : home,
+    };
+    const toX = chase.x - next.cpuPosition.x;
+    const toY = chase.y - next.cpuPosition.y;
+    const gap = Math.hypot(toX, toY);
+    const stride = Math.min(gap, CPU_MOVE_SPEED_MPS * dt);
+    const cpuPosition: Vec2 =
+      gap > 1e-6
+        ? { x: next.cpuPosition.x + (toX / gap) * stride, y: next.cpuPosition.y + (toY / gap) * stride }
+        : next.cpuPosition;
+    next = { ...next, cpuPosition };
+
+    const inReach =
+      Math.hypot(nextX - cpuPosition.x, nextY - cpuPosition.y) <= CPU_REACH_METERS &&
+      nextZ >= 0.15 &&
+      nextZ <= 1.8;
+    if (bounces === 1 && courtSideOf(nextY) === 'cpu' && inReach) {
+      const contact: Vec3 = { x: nextX, y: nextY, z: Math.max(0.4, nextZ) };
+      return {
+        ...next,
+        cpuReturnCount: next.cpuReturnCount + 1,
+        ball: {
+          active: true,
+          position: contact,
+          velocity: solveLaunch(
+            contact,
+            cpuReturnTarget(next.cpuReturnCount, bounds),
+            CPU_RETURN_FLIGHT_SECONDS
+          ),
+          isServe: false,
+          bouncesOnCurrentSide: 0,
+          elapsedUnreturnedSeconds: 0,
+          lastHitter: 'cpu',
+          netRebound: false,
+          shotIndex: next.ball.shotIndex + 1,
+        },
+        lastEventMessage: 'CPU returns.',
+      };
+    }
   }
 
   return {
